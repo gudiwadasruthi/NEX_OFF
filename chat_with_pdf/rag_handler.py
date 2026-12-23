@@ -20,7 +20,14 @@ def get_model():
     global MODEL
     if MODEL is None:
         with contextlib.redirect_stderr(io.StringIO()):
-            local_path = r"local_models/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/c9745ed1d9f207416be6d2e6f8de32d1f16199bf"
+            project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            local_path = os.path.join(
+                project_root,
+                "local_models",
+                "models--sentence-transformers--all-MiniLM-L6-v2",
+                "snapshots",
+                "c9745ed1d9f207416be6d2e6f8de32d1f16199bf",
+            )
             if os.path.exists(local_path) and os.listdir(local_path):
                 MODEL = SentenceTransformer(local_path)
             else:

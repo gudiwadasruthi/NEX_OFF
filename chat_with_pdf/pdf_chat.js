@@ -2,6 +2,16 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+function getPythonExecutable() {
+    const winVenv = path.join(PROJECT_ROOT, '.venv', 'Scripts', 'python.exe');
+    if (fs.existsSync(winVenv)) return winVenv;
+    const posixVenv = path.join(PROJECT_ROOT, '.venv', 'bin', 'python');
+    if (fs.existsSync(posixVenv)) return posixVenv;
+    return 'python';
+}
+
 const pdfDropArea = document.getElementById('pdf-drop-area');
 const pdfBrowseBtn = document.getElementById('pdf-browse-btn');
 const pdfFileInput = document.getElementById('pdf-file-input');
@@ -58,7 +68,7 @@ pdfSubmitBtn.addEventListener('click', async () => {
         return;
     }
     const file = pdfFiles[0];
-    const uploadFolder = path.resolve(__dirname, '..', '..', 'uploaded_pdfs');
+    const uploadFolder = path.join(PROJECT_ROOT, 'uploaded_pdfs');
     console.log('Resolved upload folder path:', uploadFolder);
 
     // Guarantee the folder exists right before saving
@@ -83,8 +93,7 @@ pdfSubmitBtn.addEventListener('click', async () => {
         const arrayBuffer = await file.arrayBuffer();
         fs.writeFileSync(savePath, Buffer.from(arrayBuffer));
 
-        const projectRoot = path.join(__dirname, '..', '..');
-        const pythonPath = path.join(projectRoot, '.venv', 'Scripts', 'python.exe');
+        const pythonPath = getPythonExecutable();
         const chunkerScriptPath = path.join(__dirname, 'semantic_chunker.py');
         const ragScriptPath = path.join(__dirname, 'rag_handler.py');
 
@@ -161,8 +170,7 @@ askQuestionBtn.addEventListener('click', async () => {
     askQuestionBtn.disabled = true;
     answerDisplay.style.display = 'none';
 
-    const projectRoot = path.join(__dirname, '..', '..');
-    const pythonPath = path.join(projectRoot, '.venv', 'Scripts', 'python.exe');
+    const pythonPath = getPythonExecutable();
     const ragScriptPath = path.join(__dirname, 'rag_handler.py');
 
     execFile(pythonPath, [ragScriptPath, "answer", currentPdfPaths.chunks, currentPdfPaths.embeddings, question], (error, stdout, stderr) => {
@@ -230,7 +238,7 @@ if (menuToggleBtn && pdfSidebar) {
 
 async function renderPDF(fileUrl) {
     const pdfjsLib = window['pdfjs-dist/build/pdf'];
-    pdfjsLib.GlobalWorkerOptions.workerSrc = '../../lib/pdfjs/pdf.worker.js';
+    pdfjsLib.GlobalWorkerOptions.workerSrc = '../lib/pdfjs/pdf.worker.js';
 
     const scale = 2.5; // Fixed high scale for clarity
     const loadingTask = pdfjsLib.getDocument(fileUrl);

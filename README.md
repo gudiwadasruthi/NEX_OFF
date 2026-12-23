@@ -16,7 +16,6 @@ AI-Powered Offline-First Chatbot with Document Intelligence
   <img src="https://img.shields.io/badge/python-3.8%2B-blue">
   <img src="https://img.shields.io/badge/electron-desktop-success">
   <img src="https://img.shields.io/badge/offline--first-yes-purple">
-  <img src="https://img.shields.io/badge/docker-supported-informational">
   <img src="https://img.shields.io/badge/license-MIT-orange">
 </p>
 
@@ -33,8 +32,6 @@ AI-Powered Offline-First Chatbot with Document Intelligence
 - [📊 Results & Use Cases](#results--use-cases)
 - [🔒 Security & Privacy](#security--privacy)
 - [🚀 Future Enhancements](#future-enhancements)
-- [🛠️ Run Backend (Docker)](#run-backend-docker)
-- [📦 Deployment](#deployment)
 - [🤝 Contributing](#contributing)
 - [🙏 Acknowledgements](#acknowledgements)
 - [📜 License](#license)
@@ -46,8 +43,7 @@ git clone <repository-url>
 cd NEX_OFF
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r offline/requirements.txt
-python offline/app.py
+pip install -r requirements.txt
 npm install
 npm start
 ```
@@ -119,9 +115,9 @@ NEX_OFF is an advanced AI-powered chatbot application that combines the power of
 - **Document Intelligence**: Upload and process PDFs with advanced text extraction
 - **Hybrid AI**: Combine local RAG (Retrieval-Augmented Generation) with cloud-based LLMs
 - **Offline-First**: Full functionality without internet connectivity
-- **Speech Recognition**: Built-in speech-to-text using Vosk
+- **Speech Recognition**: Planned (Vosk model not yet integrated)
 - **Cross-Platform**: Desktop application built with Electron.js
-- **Secure**: Local data storage with SQLite
+- **Secure**: Local data storage (`localStorage` and local JSON)
 - **Responsive UI**: Clean, modern interface built with Bootstrap
 
 ## 📴 Offline vs Online Capabilities
@@ -142,7 +138,6 @@ NEX_OFF is an advanced AI-powered chatbot application that combines the power of
 - **Libraries**:
   - Bootstrap 5.x - Responsive design
   - PDF.js - PDF rendering
-  - Socket.io - Real-time communication
 
 ## 🧠 System Architecture
 
@@ -158,46 +153,43 @@ NEX_OFF supports two distinct operational modes — **Offline** and **Online** �
 <p align="center"><i>Fully local pipeline — No internet or external API required. Query → Retrieve → Generate → Respond, entirely on-device using the local RAG engine and knowledge base.</i></p>
 
 **Offline Workflow:**
-1. User types a query in the Electron.js desktop app
-2. Flask backend receives and processes the query
-3. Offline RAG engine cleans, normalizes, and prepares the query
-4. Knowledge retrieval searches the local knowledge base (Education, Emergency, General)
-5. Relevance/similarity scoring ranks the best matching chunks
-6. Response is formatted and returned to the UI — 100% on-device, no data leaves the machine
+1. User types a query in the Electron.js desktop app (`offline/index.html`)
+2. Electron main process (`main.js`) spawns `offline/llm_model.py` directly via IPC (no Flask server)
+3. Offline RAG engine (`offline/rag_engine.py`) tokenizes and normalizes the query
+4. Knowledge retrieval searches `knowledge_processing/sentence_chunks.jsonl` (built from 153 JSON files in `knowledge/`)
+5. Token overlap and fuzzy similarity scoring rank the best matching topic and sections
+6. Formatted response is returned over stdout to the UI; chats are saved in `localStorage` — 100% on-device
 
 ---
 
 ### 🌐 Online Architecture
 
 <p align="center">
-  <img src="assets/oniline_architecture.png" alt="NEX_OFF Online Architecture" width="90%">
+  <img src="assets/online_architecture.png" alt="NEX_OFF Online Architecture" width="90%">
 </p>
-<p align="center"><i>Internet-connected pipeline — Uses Groq API for ultra-fast LLM inference with streaming responses. Conversation history and preferences remain stored locally.</i></p>
+<p align="center"><i>Internet-connected pipeline — Uses Groq API for fast LLM inference via HTTPS. Recent conversation context and UI chat history remain stored locally.</i></p>
 
 **Online Workflow:**
-1. User selects Online Mode and types a query in the Electron.js desktop app
-2. Flask backend validates, processes, and builds the prompt with conversation context
-3. An HTTPS request is sent to the **Groq Cloud Platform** for LLM inference
-4. Groq streams the response token by token back to the backend
-5. Response processing layer handles formatting, errors, and conversation history
-6. Final streamed response is displayed in the UI; local data (SQLite) stores chat history
+1. User selects Online Mode and types a query in the Electron.js desktop app (`online/online.html`)
+2. Electron main process (`main.js`) spawns `online/gro.py` directly via IPC
+3. `online/gro.py` loads `GROQ_API_KEY` / `GROQ_MODEL` from `.env`, attaches recent context from `online/chat_history.json`, and sends an HTTPS POST request to the **Groq Cloud Platform**
+4. Groq returns the full JSON completion response (non-streaming)
+5. Response processing cleans and formats the reply, handles errors, and saves the last 10 messages to `online/chat_history.json`
+6. Final reply is displayed in the UI and saved in Electron `localStorage`
 
 <p align="right">(<a href="#nex_off---ai-powered-chatbot-with-offline-capabilities">⬆ Back to top</a>)</p>
 
 ## ⚙️ Backend
 - **Language**: Python 3.8+
-- **Framework**: Flask
+- **Execution**: Python scripts spawned directly by Electron (`main.js` and `chat_with_pdf/pdf_chat.js`)
 - **AI/ML**:
-  - RAG (Retrieval-Augmented Generation)
-  - Groq LLM integration
-  - Vosk for speech recognition
-- **Database**: SQLite
+  - Offline RAG (`offline/llm_model.py`, `offline/rag_engine.py`)
+  - Online LLM via Groq API (`online/gro.py`)
+  - PDF Q&A via semantic chunking & SentenceTransformers (`chat_with_pdf/semantic_chunker.py`, `chat_with_pdf/rag_handler.py`)
 - **Dependencies**:
-  - Flask-CORS
-  - PyPDF2
-  - SQLAlchemy
+  - `numpy`, `requests`, `sentence-transformers`, `tiktoken`, `pymupdf`
 
-> Configure cloud LLM access by setting `GROQ_API_KEY` in your environment or editing `offline/gro.py`. Choose a supported model (e.g., `llama-3.1-8b-instant`).
+> Configure cloud LLM access by setting `GROQ_API_KEY` (and optional `GROQ_MODEL`, e.g., `llama-3.1-8b-instant`) in `.env` at the project root.
 
 ## 🚀 Getting Started
 
@@ -219,7 +211,7 @@ NEX_OFF supports two distinct operational modes — **Offline** and **Online** �
    ```bash
    python -m venv .venv
    .venv\Scripts\activate  # On Windows
-   pip install -r offline/requirements.txt
+   pip install -r requirements.txt
    ```
 
 3. Install Node.js dependencies:
@@ -228,15 +220,10 @@ NEX_OFF supports two distinct operational modes — **Offline** and **Online** �
    ```
 
 ### Running the Application
-1. Start the backend server:
-   ```bash
-   python offline/app.py
-   ```
-
-2. In a new terminal, start the Electron app:
-   ```bash
-   npm start
-   ```
+Start the Electron desktop app (it automatically spawns the Python scripts for offline, online, and PDF chat):
+```bash
+npm start
+```
 
 ## 📊 Results & Use Cases
 
@@ -248,31 +235,12 @@ NEX_OFF supports two distinct operational modes — **Offline** and **Online** �
 
 <p align="right">(<a href="#nex_off---ai-powered-chatbot-with-offline-capabilities">⬆ Back to top</a>)</p>
 
-## 🛠️ Run Backend (Docker)
-
-### Build the Docker image:
-```bash
-docker build -t nexoff-backend .
-```
-
-### Run the container:
-```bash
-docker run -p 5000:5000 nexoff-backend
-```
-
-## 📦 Deployment
-For production deployment, consider the following:
-- Use Gunicorn or uWSGI for production WSGI server
-- Set up Nginx as a reverse proxy
-- Configure environment variables for sensitive data
-- Enable HTTPS with Let's Encrypt
-
 ## 🔒 Security & Privacy
 
-- All documents are processed locally
-- No PDF data is uploaded without user consent
-- SQLite database stored on local machine
-- Offline mode ensures complete data privacy
+- All PDF documents are processed and embedded locally
+- Offline mode makes zero network requests
+- `GROQ_API_KEY` is kept in a gitignored `.env` file (not hardcoded in source)
+- Chat history and user accounts stay on the local machine (`localStorage`, `online/chat_history.json`, `users.json`)
 - No third-party tracking or analytics
 
 <p align="right">(<a href="#nex_off---ai-powered-chatbot-with-offline-capabilities">⬆ Back to top</a>)</p>
@@ -296,11 +264,11 @@ Contributions are welcome! Please follow these steps:
 5. Open a Pull Request
 
 ## 🙏 Acknowledgements
-- [Vosk](https://alphacephei.com/vosk/) for offline speech recognition
 - [PDF.js](https://mozilla.github.io/pdf.js/) for PDF rendering
 - [Bootstrap](https://getbootstrap.com/) for the UI components
-- [Flask](https://flask.palletsprojects.com/) for the backend framework
+- [SentenceTransformers](https://www.sbert.net/) for local PDF embeddings
 - [Electron](https://www.electronjs.org/) for cross-platform desktop app
+- [Groq](https://groq.com/) for fast cloud LLM inference
 
 ## 📜 License
 Distributed under the MIT License. See `LICENSE` for more information.

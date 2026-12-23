@@ -533,7 +533,7 @@
             if (activeAuthMode === 'signup') {
                 resetSignupFormInteractionState();
                 if (success) {
-                    window.location.href = 'index.html';
+                    window.location.href = 'offline/index.html';
                 } else {
                     showAuthError('signup', message);
                 }
@@ -543,7 +543,7 @@
             resetLoginFormInteractionState();
 
             if (success) {
-                window.location.href = 'index.html';
+                window.location.href = 'offline/index.html';
             } else {
                 showAuthError('login', message);
                 const loginPasswordInput = document.getElementById('login-password');

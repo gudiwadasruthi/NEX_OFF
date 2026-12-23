@@ -1,11 +1,18 @@
-const { app, BrowserWindow, ipcMain, systemPreferences } = require('electron');
+const { app, BrowserWindow, ipcMain } = require('electron');
+const fs = require('fs');
 const path = require('path');
 const { createUser, authenticateUser } = require('./auth');
 const { spawn } = require('child_process');
-const { ipcRenderer } = require('electron');
 
 let mainWindow;
-let currentSpeechProcess = null;
+
+function getPythonExecutable(projectRoot) {
+    const winVenv = path.join(projectRoot, '.venv', 'Scripts', 'python.exe');
+    if (fs.existsSync(winVenv)) return winVenv;
+    const posixVenv = path.join(projectRoot, '.venv', 'bin', 'python');
+    if (fs.existsSync(posixVenv)) return posixVenv;
+    return 'python';
+}
 
 function createWindow() {
     mainWindow = new BrowserWindow({
@@ -19,7 +26,7 @@ function createWindow() {
         show: false
     });
 
-    mainWindow.loadFile('offline/title.html');
+    mainWindow.loadFile('title.html');
 
     mainWindow.once('ready-to-show', () => {
         mainWindow.show();
@@ -85,9 +92,9 @@ ipcMain.on('signup-attempt', (event, { username, email, password }) => {
 
 // Handle chat messages using local Python process
 ipcMain.on('chat-message', (event, message) => {
-    const projectRoot = path.join(__dirname, '..');
+    const projectRoot = __dirname;
     const pythonProcess = spawn(
-        'python',
+        getPythonExecutable(projectRoot),
         [path.join('offline', 'llm_model.py'), message],
         {
             cwd: projectRoot
@@ -119,10 +126,17 @@ ipcMain.on('load-offline-model', () => {
     mainWindow.loadFile('offline/index.html');
 });
 
-// Call gro.py for online model
+// Call online/gro.py for online model
 ipcMain.on('online-message', (event, message) => {
     console.log('Received message:', message);
-    const pythonProcess = spawn('python', ['offline/gro.py', message]);
+    const projectRoot = __dirname;
+    const pythonProcess = spawn(
+        getPythonExecutable(projectRoot),
+        [path.join('online', 'gro.py'), message],
+        {
+            cwd: projectRoot
+        }
+    );
 
     let response = '';
 

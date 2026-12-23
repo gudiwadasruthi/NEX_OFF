@@ -15,7 +15,8 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+lib/*
+!lib/pdfjs/
 lib64/
 parts/
 sdist/
@@ -33,15 +34,15 @@ htmlcov/
 local_models/
 vosk-model-*/
 uploaded_pdfs/
-*_chunks.jsonl
+uploaded_pdfs/*_chunks.jsonl
+uploaded_pdfs/*_embeddings.npy
 
 # Environment files
 .env
 .env.local
-offline/__pycache__/
-online/__pycache__/
-offline/chat_history.json
-offline/users.json
+chat_history.json
+online/chat_history.json
+users.json
 
 # Logs
 *.log

@@ -1,9 +1,13 @@
 import json
+import os
 import re
 import string
 import sys
 import logging
 from difflib import SequenceMatcher
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_CHUNK_FILE = os.path.join(PROJECT_ROOT, 'knowledge_processing', 'sentence_chunks.jsonl')
 
 # Configure logging
 logging.basicConfig(
@@ -13,7 +17,7 @@ logging.basicConfig(
 )
 
 class SentenceRAGEngine:
-    def __init__(self, chunk_file='knowledge_processing/sentence_chunks.jsonl'):
+    def __init__(self, chunk_file=DEFAULT_CHUNK_FILE):
         self.chunk_file = chunk_file
         self.chunks = self.load_chunks()
         self.last_topic = None

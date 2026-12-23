@@ -10,8 +10,16 @@ import re
 import html
 import os
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
+HISTORY_FILE = os.path.join(SCRIPT_DIR, "chat_history.json")
+
 def _load_env():
-    for env_path in [".env", os.path.join(os.path.dirname(__file__), ".env")]:
+    for env_path in [
+        os.path.join(PROJECT_ROOT, ".env"),
+        os.path.join(SCRIPT_DIR, ".env"),
+        ".env",
+    ]:
         try:
             if os.path.exists(env_path):
                 with open(env_path, "r", encoding="utf-8") as f:
@@ -42,8 +50,8 @@ chat_histories = {}
 
 def load_chat_history():
     try:
-        if os.path.exists('chat_history.json'):
-            with open('chat_history.json', 'r') as f:
+        if os.path.exists(HISTORY_FILE):
+            with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
                 return json.load(f)
     except Exception as e:
         print(f"Error loading chat history: {e}", file=sys.stderr)
@@ -51,7 +59,7 @@ def load_chat_history():
 
 def save_chat_history():
     try:
-        with open('chat_history.json', 'w') as f:
+        with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
             json.dump(chat_histories, f)
     except Exception as e:
         print(f"Error saving chat history: {e}", file=sys.stderr)
@@ -59,8 +67,8 @@ def save_chat_history():
 def format_response(text):
     # Clean up special characters and formatting
     text = text.replace('•', '•')  # Replace special bullet character
-    text = re.sub(r'\\([^]+)\\*', r'\1', text)  # Remove ** from headers
-    text = re.sub(r'\([^]+)\*', r'\1', text)  # Remove single *
+    text = re.sub(r'\*\*([^*]+)\*\*', r'\1', text)  # Remove ** from headers
+    text = re.sub(r'\*([^*]+)\*', r'\1', text)  # Remove single *
     
     # Split into lines for processing
     lines = text.splitlines()
@@ -95,7 +103,7 @@ def format_response(text):
             continue
         
         # Handle bullet points
-        if stripped.startswith('•') or stripped.startswith('•'):
+        if stripped.startswith('•'):
             if current_paragraph:
                 html_lines.append(f'<p>{" ".join(current_paragraph)}</p>')
                 current_paragraph = []
@@ -230,7 +238,7 @@ def format_console_output(text):
     return text.strip()
 
 class GroqLLM:
-    def _init_(self):
+    def __init__(self):
         self.api_key = API_KEY
         self.model = MODEL
         self.api_url = API_URL
