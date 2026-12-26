@@ -1,8 +1,12 @@
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('child_process');
+const { spawn } = require('child_process');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
+const DEFAULT_MAX_TOKENS = 240;
+const DEFAULT_OVERLAP_TOKENS = 32;
+const DEFAULT_TOP_K = 3;
+const DEFAULT_MIN_SCORE = 0.25;
 
 function getPythonExecutable() {
     const winVenv = path.join(PROJECT_ROOT, '.venv', 'Scripts', 'python.exe');
@@ -12,6 +16,120 @@ function getPythonExecutable() {
     return 'python';
 }
 
+// --- Persistent Offline Python Worker (loads MiniLM once per session) ---
+let workerProc = null;
+let workerBuffer = '';
+let nextReqId = 1;
+const pendingRequests = new Map();
+
+function rejectAllPending(reason) {
+    for (const [, { reject }] of pendingRequests) {
+        reject(new Error(reason));
+    }
+    pendingRequests.clear();
+}
+
+function ensureWorker() {
+    if (workerProc && !workerProc.killed && workerProc.exitCode === null) {
+        return workerProc;
+    }
+
+    const pythonPath = getPythonExecutable();
+    const ragScriptPath = path.join(__dirname, 'rag_handler.py');
+
+    workerBuffer = '';
+    workerProc = spawn(pythonPath, [ragScriptPath, 'serve'], {
+        cwd: PROJECT_ROOT,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+            ...process.env,
+            HF_HUB_OFFLINE: '1',
+            TRANSFORMERS_OFFLINE: '1',
+            PYTHONUNBUFFERED: '1',
+            PYTHONIOENCODING: 'utf-8',
+            PYTHONUTF8: '1',
+        },
+    });
+
+    // Decode as streaming UTF-8 so multi-byte characters split across chunks stay intact.
+    workerProc.stdout.setEncoding('utf8');
+    workerProc.stderr.setEncoding('utf8');
+
+    workerProc.stdout.on('data', (chunk) => {
+        workerBuffer += chunk;
+        let newlineIdx;
+        while ((newlineIdx = workerBuffer.indexOf('\n')) !== -1) {
+            const line = workerBuffer.slice(0, newlineIdx).trim();
+            workerBuffer = workerBuffer.slice(newlineIdx + 1);
+            if (!line) continue;
+
+            try {
+                const msg = JSON.parse(line);
+                const pending = pendingRequests.get(msg.id);
+                if (pending) {
+                    pendingRequests.delete(msg.id);
+                    pending.resolve(msg);
+                }
+            } catch (err) {
+                console.error('Worker sent non-JSON line:', line);
+            }
+        }
+    });
+
+    workerProc.stderr.on('data', (chunk) => {
+        console.log('[PDF Worker]', chunk.trim());
+    });
+
+    workerProc.on('error', (err) => {
+        console.error('PDF worker failed to start:', err);
+        workerProc = null;
+        rejectAllPending(`Failed to start Python worker: ${err.message}`);
+    });
+
+    workerProc.on('close', (code) => {
+        console.log(`PDF worker exited (code=${code})`);
+        workerProc = null;
+        rejectAllPending('PDF worker stopped unexpectedly.');
+    });
+
+    return workerProc;
+}
+
+function sendWorkerRequest(payload) {
+    return new Promise((resolve, reject) => {
+        const proc = ensureWorker();
+        const id = nextReqId++;
+        pendingRequests.set(id, { resolve, reject });
+        try {
+            proc.stdin.write(JSON.stringify({ id, ...payload }) + '\n');
+        } catch (err) {
+            pendingRequests.delete(id);
+            reject(err);
+        }
+    });
+}
+
+function stopWorker() {
+    if (!workerProc) return;
+    const proc = workerProc;
+    workerProc = null;
+    try {
+        proc.stdin.write(JSON.stringify({ id: 0, cmd: 'shutdown' }) + '\n');
+    } catch (_) {
+        // Ignore pipe errors during teardown
+    }
+    setTimeout(() => {
+        try {
+            if (proc.exitCode === null) proc.kill();
+        } catch (_) {
+            // Already exited
+        }
+    }, 300);
+}
+
+window.addEventListener('beforeunload', stopWorker);
+
+// --- DOM References ---
 const pdfDropArea = document.getElementById('pdf-drop-area');
 const pdfBrowseBtn = document.getElementById('pdf-browse-btn');
 const pdfFileInput = document.getElementById('pdf-file-input');
@@ -24,57 +142,88 @@ const answerDisplay = document.getElementById('answer-display');
 const answerContent = document.getElementById('answer-content');
 
 let pdfFiles = [];
-let currentPdfPaths = {}; // To store paths for chunks and embeddings
+let currentPdfPaths = {};
 let pdfDoc = null;
+
+function setStatus(text, color = 'green', autoHideMs = 0) {
+    pdfStatus.textContent = text;
+    pdfStatus.style.color = color;
+    pdfStatus.style.display = 'block';
+    if (autoHideMs > 0) {
+        setTimeout(() => {
+            if (pdfStatus.textContent === text) {
+                pdfStatus.style.display = 'none';
+            }
+        }, autoHideMs);
+    }
+}
+
+function escapeHtml(text) {
+    return String(text ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function sanitizeDisplayText(text) {
+    // Strip control chars while preserving meaningful Unicode punctuation.
+    return String(text ?? '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '').trim();
+}
 
 pdfDropArea.addEventListener('click', () => pdfFileInput.click());
 pdfBrowseBtn.addEventListener('click', (e) => { e.stopPropagation(); pdfFileInput.click(); });
 pdfFileInput.addEventListener('change', (e) => {
     for (const file of e.target.files) {
-        if (!pdfFiles.some(f => f.name === file.name)) {
+        if (!pdfFiles.some((f) => f.name === file.name)) {
             pdfFiles.push(file);
         }
     }
     renderPdfFileList();
 });
 pdfDropArea.addEventListener('dragover', (e) => { e.preventDefault(); pdfDropArea.style.background = '#f0f0f0'; });
-pdfDropArea.addEventListener('dragleave', (e) => { e.preventDefault(); pdfDropArea.style.background = '#fff'; });
+pdfDropArea.addEventListener('dragleave', (e) => { e.preventDefault(); pdfDropArea.style.background = ''; });
 pdfDropArea.addEventListener('drop', (e) => {
     e.preventDefault();
-    pdfDropArea.style.background = '#fff';
+    pdfDropArea.style.background = '';
     for (const file of e.dataTransfer.files) {
-        if (file.type === 'application/pdf' && !pdfFiles.some(f => f.name === file.name)) {
+        if (file.type === 'application/pdf' && !pdfFiles.some((f) => f.name === file.name)) {
             pdfFiles.push(file);
         }
     }
     renderPdfFileList();
 });
+
 function renderPdfFileList() {
     pdfFileList.innerHTML = '';
     pdfFiles.forEach((file, idx) => {
         const fileDiv = document.createElement('div');
-        fileDiv.innerHTML = `<span style='font-size:1.2rem; margin-right:8px;'>📄</span> <span style='flex:1;'>${file.name}</span> <span style='color:#888; font-size:0.95rem; margin-right:8px;'>${(file.size/1024/1024).toFixed(1)}MB</span> <button class='remove-btn' onclick='removePdfFile(${idx})'>✕</button>`;
+        fileDiv.innerHTML =
+            `<span style="font-size:1.2rem; margin-right:8px;">📄</span>` +
+            `<span style="flex:1;">${escapeHtml(file.name)}</span>` +
+            `<span style="color:#888; font-size:0.95rem; margin-right:8px;">${(file.size / 1024 / 1024).toFixed(1)}MB</span>` +
+            `<button class="remove-btn" onclick="removePdfFile(${idx})">✕</button>`;
         pdfFileList.appendChild(fileDiv);
     });
 }
-window.removePdfFile = function(idx) {
+
+window.removePdfFile = function (idx) {
     pdfFiles.splice(idx, 1);
     renderPdfFileList();
-}
+};
 
 pdfSubmitBtn.addEventListener('click', async () => {
     if (pdfFiles.length === 0) {
         alert('Please select a PDF file to upload.');
         return;
     }
+
     const file = pdfFiles[0];
     const uploadFolder = path.join(PROJECT_ROOT, 'uploaded_pdfs');
-    console.log('Resolved upload folder path:', uploadFolder);
 
-    // Guarantee the folder exists right before saving
     try {
         if (!fs.existsSync(uploadFolder)) {
-            console.log('Upload folder does not exist. Creating it...');
             fs.mkdirSync(uploadFolder, { recursive: true });
         }
     } catch (err) {
@@ -87,118 +236,97 @@ pdfSubmitBtn.addEventListener('click', async () => {
     const outputJsonlPath = savePath.replace(/\.pdf$/i, '_chunks.jsonl');
     const embeddingsPath = savePath.replace(/\.pdf$/i, '_embeddings.npy');
 
-    // Save the PDF file
+    pdfSubmitBtn.disabled = true;
     try {
-        console.log('Saving PDF to:', savePath);
         const arrayBuffer = await file.arrayBuffer();
         fs.writeFileSync(savePath, Buffer.from(arrayBuffer));
 
-        const pythonPath = getPythonExecutable();
-        const chunkerScriptPath = path.join(__dirname, 'semantic_chunker.py');
-        const ragScriptPath = path.join(__dirname, 'rag_handler.py');
+        setStatus('Indexing PDF locally (first run loads MiniLM model)...', '#4a90e2');
 
-        // --- New Two-Stage Pipeline ---
-        // Stage 1a: Extract and Chunk PDF
-        pdfStatus.textContent = 'Step 1/2: Extracting text and creating chunks...';
-        pdfStatus.style.display = 'block';
-        pdfStatus.style.color = 'green';
-
-        execFile(pythonPath, [chunkerScriptPath, savePath, outputJsonlPath], (error, stdout, stderr) => {
-            if (error) {
-                console.error('Extraction error:', error);
-                console.error('Extraction stderr:', stderr);
-                pdfStatus.textContent = 'Extraction failed. Check console.';
-                pdfStatus.style.color = 'red';
-                setTimeout(() => { pdfStatus.style.display = 'none'; }, 4000);
-                return;
-            }
-            console.log('Extraction stdout:', stdout);
-            console.log('Extraction stderr:', stderr);
-
-            // Check if the output files were created
-            if (!fs.existsSync(outputJsonlPath)) {
-                console.error('Chunks file was not created:', outputJsonlPath);
-                pdfStatus.textContent = 'Chunking failed - no chunks file created.';
-                pdfStatus.style.color = 'red';
-                setTimeout(() => { pdfStatus.style.display = 'none'; }, 4000);
-                return;
-            }
-
-            // Stage 1b: Compute and Save Embeddings
-            pdfStatus.textContent = 'Step 2/2: Computing embeddings (may take a moment)...';
-            execFile(pythonPath, [ragScriptPath, "embed", outputJsonlPath, embeddingsPath], (err, out, serr) => {
-                if (err) {
-                    console.error('Embedding error:', err);
-                    console.error('Embedding stderr:', serr);
-                    pdfStatus.textContent = 'Embedding failed. Check console.';
-                    pdfStatus.style.color = 'red';
-                    setTimeout(() => { pdfStatus.style.display = 'none'; }, 4000);
-                    return;
-                }
-                console.log('Embedding stdout:', out);
-                console.log('Embedding stderr:', serr);
-                pdfStatus.textContent = 'Done! Ready for questions.';
-                currentPdfPaths = { chunks: outputJsonlPath, embeddings: embeddingsPath, pdf: savePath };
-                setTimeout(() => { pdfStatus.style.display = 'none'; }, 3000);
-                // Render the PDF in the left panel
-                renderPDF(savePath);
-            });
+        const resp = await sendWorkerRequest({
+            cmd: 'index',
+            pdf_path: savePath,
+            chunks_path: outputJsonlPath,
+            embeddings_path: embeddingsPath,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            overlap_tokens: DEFAULT_OVERLAP_TOKENS,
+            force: false,
         });
+
+        if (!resp.ok) {
+            console.error('Indexing failed:', resp);
+            setStatus(resp.error || 'PDF processing failed.', 'red', 6000);
+            return;
+        }
+
+        currentPdfPaths = { chunks: outputJsonlPath, embeddings: embeddingsPath, pdf: savePath };
+        console.log('PDF index result:', resp);
+
+        if (resp.reused) {
+            setStatus('Loaded existing index. Ready for questions!', 'green', 3000);
+        } else {
+            setStatus(`Done! Indexed ${resp.chunk_count} passages.`, 'green', 3500);
+        }
+
+        await renderPDF(savePath);
     } catch (err) {
         console.error('Failed to save or process PDF:', err);
-        alert(`An error occurred while trying to save the PDF. Please check the console for details.\n\nError: ${err.message}`);
-        pdfStatus.textContent = 'File processing failed.';
-        pdfStatus.style.color = 'red';
-        pdfStatus.style.display = 'block';
+        setStatus(`File processing failed: ${err.message}`, 'red', 6000);
+    } finally {
+        pdfSubmitBtn.disabled = false;
     }
 });
 
-// --- Fast Question Answering ---
+// --- Fast Extractive Question Answering (reuses loaded model & cached index) ---
 askQuestionBtn.addEventListener('click', async () => {
     const question = pdfChatInput.value.trim();
     if (!question) {
         alert('Please enter a question.');
         return;
     }
-    
+
     if (!currentPdfPaths.chunks || !fs.existsSync(currentPdfPaths.chunks)) {
         alert('Please upload and process a PDF first.');
         return;
     }
 
-    askQuestionBtn.textContent = 'Thinking...';
+    askQuestionBtn.textContent = 'Searching...';
     askQuestionBtn.disabled = true;
     answerDisplay.style.display = 'none';
 
-    const pythonPath = getPythonExecutable();
-    const ragScriptPath = path.join(__dirname, 'rag_handler.py');
+    try {
+        const resp = await sendWorkerRequest({
+            cmd: 'answer',
+            chunks_path: currentPdfPaths.chunks,
+            embeddings_path: currentPdfPaths.embeddings,
+            question,
+            top_k: DEFAULT_TOP_K,
+            min_score: DEFAULT_MIN_SCORE,
+        });
 
-    execFile(pythonPath, [ragScriptPath, "answer", currentPdfPaths.chunks, currentPdfPaths.embeddings, question], (error, stdout, stderr) => {
-        askQuestionBtn.textContent = 'Ask Question';
-        askQuestionBtn.disabled = false;
         answerDisplay.style.display = 'block';
 
-        try {
-            const data = JSON.parse(stdout);
-            if (Array.isArray(data)) {
-                if (data.length === 0) {
-                    answerContent.innerHTML = "<div class='chatgpt-answer'>No relevant answer found in the document.</div>";
-                } else {
-                    // Use the improved renderAnswers for clickable answer-to-page navigation
-                    renderAnswers(data);
-                }
-            } else if (data && data.message) {
-                answerContent.innerHTML = `<div class='chatgpt-answer'>${data.message}</div>`;
-            } else if (data && data.error) {
-                answerContent.innerHTML = `<div class='chatgpt-answer' style=\"color:red;\">${data.error}</div>`;
-            } else {
-                answerContent.innerHTML = "<div class='chatgpt-answer'>Unexpected response format.</div>";
-            }
-        } catch (e) {
-            answerContent.textContent = stdout.trim() || "Sorry, an error occurred. Please check the console.";
-            console.error('Answering error:', stderr || error || e);
+        if (!resp.ok) {
+            answerContent.innerHTML =
+                `<div class="chatgpt-answer"><div class="answer-bubble" style="border:1px solid #ff5c5c;">${escapeHtml(resp.error || 'Search failed.')}</div></div>`;
+            return;
         }
-    });
+
+        if (Array.isArray(resp.results) && resp.results.length > 0) {
+            renderAnswers(resp.results);
+        } else {
+            const msg = resp.message || 'The requested information could not be found in this document.';
+            answerContent.innerHTML = `<div class="chatgpt-answer"><div class="answer-bubble">${escapeHtml(msg)}</div></div>`;
+        }
+    } catch (err) {
+        answerDisplay.style.display = 'block';
+        answerContent.innerHTML =
+            `<div class="chatgpt-answer"><div class="answer-bubble" style="border:1px solid #ff5c5c;">${escapeHtml(err.message)}</div></div>`;
+        console.error('Answering error:', err);
+    } finally {
+        askQuestionBtn.textContent = 'Ask Question';
+        askQuestionBtn.disabled = false;
+    }
 });
 
 pdfChatInput.addEventListener('keypress', (e) => {
@@ -206,11 +334,6 @@ pdfChatInput.addEventListener('keypress', (e) => {
         askQuestionBtn.click();
     }
 });
-
-// Helper to remove non-ASCII/unprintable characters
-function sanitizeText(text) {
-  return text.replace(/[^\x20-\x7E\n.,;:!?'"()\[\]{}<>@#$%^&*_+=|/\\-]/g, "");
-}
 
 // Theme toggle logic
 const themeToggle = document.getElementById('themeToggle');
@@ -221,13 +344,12 @@ themeToggle.addEventListener('click', () => {
     themeToggle.textContent = isLight ? '☀️' : '🌙';
 });
 
-// Sidebar toggle for new layout
+// Sidebar toggle for three-column layout
 const menuToggleBtn = document.getElementById('menuToggleBtn');
 const pdfSidebar = document.getElementById('pdfSidebar');
 if (menuToggleBtn && pdfSidebar) {
     menuToggleBtn.addEventListener('click', () => {
         pdfSidebar.classList.toggle('sidebar-hidden');
-        // If hidden, expand pdfPanel and chatPanel
         if (pdfSidebar.classList.contains('sidebar-hidden')) {
             document.getElementById('pdfPanel').style.marginLeft = '32px';
         } else {
@@ -240,7 +362,7 @@ async function renderPDF(fileUrl) {
     const pdfjsLib = window['pdfjs-dist/build/pdf'];
     pdfjsLib.GlobalWorkerOptions.workerSrc = '../lib/pdfjs/pdf.worker.js';
 
-    const scale = 2.5; // Fixed high scale for clarity
+    const scale = 2.5;
     const loadingTask = pdfjsLib.getDocument(fileUrl);
     pdfDoc = await loadingTask.promise;
 
@@ -257,7 +379,6 @@ async function renderPDF(fileUrl) {
         canvas.width = viewport.width;
         canvas.height = viewport.height;
 
-        // Set CSS size for retina clarity
         canvas.style.width = (viewport.width / scale) + 'px';
         canvas.style.height = (viewport.height / scale) + 'px';
 
@@ -277,19 +398,31 @@ function scrollToPage(pageNum) {
     }
 }
 
-// Update answer rendering to support click-to-scroll
 function renderAnswers(data) {
-    const answerContent = document.getElementById('answer-content');
-    let html = "<div class='chatgpt-answer'>";
-    data.forEach(chunk => {
-        const point = sanitizeText(chunk.content.trim());
+    const html = ['<div class="chatgpt-answer">'];
+    data.forEach((chunk) => {
+        const point = escapeHtml(sanitizeDisplayText(chunk.content));
         if (!point) return;
-        html += `<div class='answer-bubble' onclick='scrollToPage(${chunk.page})'>
-            <b style='display:block; text-align:left; margin-bottom:8px;'>${chunk.section_title}</b><br>${point}
-        </div>`;
+        const title = escapeHtml(chunk.section_title || 'Untitled Section');
+        const pageNum = Number(chunk.page) || 1;
+        const scoreText =
+            typeof chunk.score === 'number' && Number.isFinite(chunk.score)
+                ? `Similarity: ${chunk.score.toFixed(2)}`
+                : '';
+
+        html.push(
+            `<div class="answer-bubble" title="Click to jump to Page ${pageNum}" onclick="scrollToPage(${pageNum})">` +
+                `<div class="answer-meta">` +
+                    `<span class="answer-page">Page ${pageNum}</span>` +
+                    (scoreText ? `<span class="answer-score">${scoreText}</span>` : '') +
+                `</div>` +
+                `<b style="display:block; text-align:left; margin-bottom:6px;">${title}</b>` +
+                `<div>${point}</div>` +
+            `</div>`
+        );
     });
-    html += "</div>";
-    answerContent.innerHTML = html;
+    html.push('</div>');
+    answerContent.innerHTML = html.join('');
 }
 
 // --- Resizable Panels Logic for Three-Column Layout ---
@@ -298,41 +431,44 @@ function setupResizablePanels() {
     const sidebarResizer = document.getElementById('sidebarResizer');
     const pdfPanel = document.getElementById('pdfPanel');
     const pdfResizer = document.getElementById('pdfResizer');
-    const chatPanel = document.getElementById('chatPanel');
 
-    // Sidebar <-> PDF Panel
     let isResizingSidebar = false;
-    sidebarResizer.addEventListener('mousedown', function(e) {
+    sidebarResizer.addEventListener('mousedown', () => {
         isResizingSidebar = true;
         document.body.style.cursor = 'col-resize';
     });
-    document.addEventListener('mousemove', function(e) {
+    document.addEventListener('mousemove', (e) => {
         if (!isResizingSidebar) return;
         let newWidth = e.clientX - sidebar.parentElement.getBoundingClientRect().left;
         newWidth = Math.max(120, Math.min(400, newWidth));
         sidebar.style.width = newWidth + 'px';
     });
-    document.addEventListener('mouseup', function() {
+    document.addEventListener('mouseup', () => {
         isResizingSidebar = false;
         document.body.style.cursor = '';
     });
 
-    // PDF Panel <-> Chat Panel
     let isResizingPdf = false;
-    pdfResizer.addEventListener('mousedown', function(e) {
+    pdfResizer.addEventListener('mousedown', () => {
         isResizingPdf = true;
         document.body.style.cursor = 'col-resize';
     });
-    document.addEventListener('mousemove', function(e) {
+    document.addEventListener('mousemove', (e) => {
         if (!isResizingPdf) return;
-        const flexRowRect = pdfPanel.parentElement.getBoundingClientRect();
         let newWidth = e.clientX - pdfPanel.getBoundingClientRect().left;
         newWidth = Math.max(180, Math.min(900, newWidth));
         pdfPanel.style.width = newWidth + 'px';
     });
-    document.addEventListener('mouseup', function() {
+    document.addEventListener('mouseup', () => {
         isResizingPdf = false;
         document.body.style.cursor = '';
     });
 }
-window.addEventListener('DOMContentLoaded', setupResizablePanels); 
+
+window.addEventListener('DOMContentLoaded', () => {
+    setupResizablePanels();
+    // Lazily pre-warm the local MiniLM worker so the first question is fast.
+    sendWorkerRequest({ cmd: 'warmup' }).catch((err) => {
+        console.warn('Background model warmup skipped:', err.message);
+    });
+});

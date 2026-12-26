@@ -301,6 +301,30 @@ body.light-mode .answer-bubble {
     color: #232a3a;
     box-shadow: 0 2px 12px rgba(60,60,60,0.08);
 }
+.answer-bubble {
+    cursor: pointer;
+}
+.answer-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+    font-size: 0.78em;
+    opacity: 0.9;
+}
+.answer-page {
+    background: rgba(255, 255, 255, 0.2);
+    padding: 2px 8px;
+    border-radius: 10px;
+    font-weight: 600;
+}
+body.light-mode .answer-page {
+    background: rgba(35, 42, 58, 0.12);
+}
+.answer-score {
+    font-family: Consolas, monospace;
+    opacity: 0.85;
+}
 input[type="text"] {
     background: #232a3a;
     color: #f3f6fa;

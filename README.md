@@ -28,6 +28,7 @@ AI-Powered Offline-First Chatbot with Document Intelligence
 - [🚀 Getting Started](#getting-started)
 - [🎥 Demo & Screenshots](#demo--screenshots)
 - [🧠 System Architecture](#system-architecture)
+- [📄 Chat with PDF (Offline Semantic Retrieval)](#chat-with-pdf-offline-semantic-retrieval)
 - [📴 Offline vs Online Capabilities](#offline-vs-online-capabilities)
 - [📊 Results & Use Cases](#results--use-cases)
 - [🔒 Security & Privacy](#security--privacy)
@@ -112,12 +113,12 @@ NEX_OFF is an advanced AI-powered chatbot application that combines the power of
 </p>
 
 ## ✨ Features
-- **Document Intelligence**: Upload and process PDFs with advanced text extraction
-- **Hybrid AI**: Combine local RAG (Retrieval-Augmented Generation) with cloud-based LLMs
-- **Offline-First**: Full functionality without internet connectivity
+- **Offline Semantic Document Retrieval & Extractive QA**: Upload PDFs and retrieve relevant original passages with clickable source-page navigation — fully offline, with no generative LLM or external API
+- **Hybrid Modes**: Local rule/RAG knowledge assistant, offline extractive PDF Q&A, and optional online Groq LLM mode
+- **Offline-First**: Offline chat and Chat with PDF work without internet connectivity
 - **Speech Recognition**: Planned (Vosk model not yet integrated)
 - **Cross-Platform**: Desktop application built with Electron.js
-- **Secure**: Local data storage (`localStorage` and local JSON)
+- **Secure**: Local data storage (`localStorage`, local JSON, JSONL, and NumPy `.npy`)
 - **Responsive UI**: Clean, modern interface built with Bootstrap
 
 ## 📴 Offline vs Online Capabilities
@@ -125,8 +126,8 @@ NEX_OFF is an advanced AI-powered chatbot application that combines the power of
 | Feature | Offline | Online |
 |------|------|------|
 | Chat Interface | ✅ | ✅ |
-| PDF Upload & Parsing | ✅ | ✅ |
-| RAG-based QA | ✅ | ✅ |
+| PDF Upload & Extractive QA | ✅ (Semantic Retrieval) | — (Separate Local Module) |
+| Local Knowledge RAG | ✅ | — |
 | Cloud LLM (Groq) | ❌ | ✅ |
 | Local Storage | ✅ | ✅ |
 
@@ -179,15 +180,56 @@ NEX_OFF supports two distinct operational modes — **Offline** and **Online** �
 
 <p align="right">(<a href="#nex_off---ai-powered-chatbot-with-offline-capabilities">⬆ Back to top</a>)</p>
 
+## 📄 Chat with PDF (Offline Semantic Retrieval)
+
+The **Chat with PDF** module (`chat_with_pdf/`) is an **Offline Semantic Document Retrieval and Extractive Question-Answering System** — it is **not** a generative RAG system. It never calls Groq, OpenAI, Gemini, or any local/cloud generative LLM. Every answer consists of original passages extracted from the PDF along with their section title, page number, and raw cosine similarity score.
+
+### 1. Document Ingestion Pipeline
+1. User selects a PDF in `chat_with_pdf/pdf_chat.html` (`pdf_chat.js`).
+2. A persistent local Python worker (`chat_with_pdf/rag_handler.py serve`) receives an `index` request over stdin/stdout JSON lines.
+3. If a valid **index v2** matching the PDF's SHA-256 hash already exists on disk, indexing is skipped and the existing index is reused.
+4. Otherwise, `chat_with_pdf/semantic_chunker.py` extracts text with PyMuPDF (`pymupdf`), estimates the dominant body font size, detects structural headings conservatively, cleans line-wrap/hyphenation artifacts, and splits sections into sentences.
+5. Chunks are packed using the **native WordPiece tokenizer** of `sentence-transformers/all-MiniLM-L6-v2` (no `tiktoken`):
+   - Default max chunk size: **240 content tokens** (validated against the model's `max_seq_length` of **256**, reserving `[CLS]` and `[SEP]`).
+   - Default overlap: **32 tokens** (sentence-boundary overlap where possible).
+   - Exceptionally long single sentences are split at MiniLM token boundaries so no chunk exceeds model capacity.
+   - Empty chunks, exact duplicates, tiny orphaned fragments, and redundant trailing subset chunks are suppressed.
+6. `rag_handler.py` batch-encodes chunks into **384-dimensional L2-normalized `float32`** embeddings and atomically persists:
+   - `uploaded_pdfs/<name>_chunks.jsonl` (text + `id`, `document_id`, `source_file`, `doc_sha256`, `index_version`, `model_name`, `max_seq_length`, `section_title`, `page`, `tokens`, `chunk_type`)
+   - `uploaded_pdfs/<name>_embeddings.npy` (`(N, 384)` `float32` array)
+
+### 2. Runtime Query Retrieval Pipeline
+1. User enters a question in the PDF chat panel.
+2. The persistent worker validates the question, reuses the already-loaded MiniLM model and cached in-memory index (no model reload per query).
+3. The query is encoded into a normalized 384-dim vector using the same MiniLM model.
+4. Cosine similarity is computed via dot product (`embeddings @ query_vector`).
+5. Candidates are ranked descending, **each filtered individually** against the configurable threshold (default `0.25`), deduplicated against highly overlapping passages, and capped at `top_k = 3`.
+6. Results display the original extracted text, section title, source page badge, and raw cosine similarity (not presented as a confidence percentage). Clicking any result scrolls the PDF.js viewer directly to the source page.
+7. If no candidate meets the threshold, the UI responds: *"The requested information could not be found in this document."*
+
+### 3. Offline Requirements & Index Safety
+- Requires the local snapshot of `sentence-transformers/all-MiniLM-L6-v2` under `local_models/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/<revision>/` (set `NEXOFF_EMBEDDING_MODEL_PATH` to override).
+- `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, and `local_files_only=True` are strictly enforced; missing assets raise a clear error instead of downloading.
+- Older indexes missing `index_version: 2` (or with mismatched shapes/dimensions/NaN values) are rejected cleanly with a prompt to re-process the PDF.
+- The regular offline knowledge chatbot (`offline/llm_model.py`, `offline/rag_engine.py`) does **not** import PyTorch, Transformers, or SentenceTransformers.
+
+### 4. Technical Limitations & Future Enhancements
+- **Limitations**: Extractive only (no synthesized answers across distant pages); scanned/image-only PDFs require OCR; encrypted PDFs are rejected; CPU-only initial PyTorch/MiniLM load takes several seconds once per session; heading heuristics may miss unusual multi-column layouts.
+- **Future Enhancements**: Optional local OCR for scanned PDFs, multi-column layout analysis, sentence-level extractive highlighting inside the PDF.js viewer, multi-document search, and configurable similarity threshold controls in the UI.
+
+<p align="right">(<a href="#nex_off---ai-powered-chatbot-with-offline-capabilities">⬆ Back to top</a>)</p>
+
 ## ⚙️ Backend
 - **Language**: Python 3.8+
-- **Execution**: Python scripts spawned directly by Electron (`main.js` and `chat_with_pdf/pdf_chat.js`)
+- **Execution**:
+  - Offline & Online chat: Python scripts spawned via Electron IPC (`main.js`)
+  - Chat with PDF: Persistent JSON-lines Python worker (`chat_with_pdf/rag_handler.py serve`) that loads `all-MiniLM-L6-v2` once per session
 - **AI/ML**:
-  - Offline RAG (`offline/llm_model.py`, `offline/rag_engine.py`)
+  - Offline knowledge RAG (`offline/llm_model.py`, `offline/rag_engine.py`)
   - Online LLM via Groq API (`online/gro.py`)
-  - PDF Q&A via semantic chunking & SentenceTransformers (`chat_with_pdf/semantic_chunker.py`, `chat_with_pdf/rag_handler.py`)
+  - Offline semantic PDF retrieval & extractive QA (`chat_with_pdf/semantic_chunker.py`, `chat_with_pdf/rag_handler.py`)
 - **Dependencies**:
-  - `numpy`, `requests`, `sentence-transformers`, `tiktoken`, `pymupdf`
+  - `numpy`, `requests`, `sentence-transformers`, `pymupdf`
 
 > Configure cloud LLM access by setting `GROQ_API_KEY` (and optional `GROQ_MODEL`, e.g., `llama-3.1-8b-instant`) in `.env` at the project root.
 
